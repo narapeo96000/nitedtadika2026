@@ -1216,7 +1216,8 @@
     };
 
     // ---- API helper: GET สำหรับอ่าน / POST สำหรับเขียน ----
-    const READ_ACTIONS = new Set(['getTadikaList', 'getStats', 'getUsers', 'getTadikaData', 'getEvaluations']);
+    // GET เฉพาะข้อมูลสาธารณะ ส่วนที่ต้องใช้ token ส่งด้วย POST เพื่อไม่ให้ token ค้างใน URL
+    const READ_ACTIONS = new Set(['getTadikaList', 'getStats']);
     const CACHEABLE_ACTIONS = new Set(['getTadikaList', 'getStats']);
     function setConnectionStatus(online) {
       const el = document.getElementById('connectionStatus');
@@ -1229,12 +1230,41 @@
       if (typeof payload === 'string' || typeof payload === 'number') return '&id=' + encodeURIComponent(payload);
       return '&payload=' + encodeURIComponent(JSON.stringify(payload));
     }
+    // session หมดอายุ: ถามรหัสผ่านแล้วส่งคำขอเดิมซ้ำ ข้อมูลในแบบฟอร์มไม่หาย
+    let reauthPromise = null;
     async function api(action, payload) {
+      const res = await sendRequest(action, payload);
+      if (!res || res.code !== 'AUTH_REQUIRED' || !currentUser.username || action === 'login' || action === 'logout') return res;
+      if (!reauthPromise) reauthPromise = reauthenticate().finally(() => { reauthPromise = null; });
+      return await reauthPromise ? sendRequest(action, payload) : res;
+    }
+    async function reauthenticate() {
+      const username = currentUser.username;
+      const result = await Swal.fire({
+        title: 'ยืนยันตัวตนอีกครั้ง', text: 'หมดเวลาเข้าสู่ระบบ ข้อมูลที่กรอกยังอยู่ครบ',
+        input: 'password', inputLabel: 'รหัสผ่านของ ' + username, inputAttributes: { autocomplete: 'current-password' },
+        showCancelButton: true, confirmButtonText: 'ยืนยัน', cancelButtonText: 'ยกเลิก',
+        allowOutsideClick: false, showLoaderOnConfirm: true,
+        preConfirm: async password => {
+          if (!password) { Swal.showValidationMessage('กรุณากรอกรหัสผ่าน'); return false; }
+          try {
+            const res = await sendRequest('login', { username, password });
+            if (res.success) return res.userData;
+            Swal.showValidationMessage(escHtml(res.message || 'ยืนยันตัวตนไม่สำเร็จ'));
+          } catch (err) { Swal.showValidationMessage('เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง'); }
+          return false;
+        }
+      });
+      if (!result.isConfirmed || !result.value || currentUser.username !== username) return false;
+      currentUser = result.value;
+      return true;
+    }
+    async function sendRequest(action, payload) {
       const cacheKey = 'nitedtadika:api:' + action + ':' + (payload == null ? '' : JSON.stringify(payload));
       try {
         const response = READ_ACTIONS.has(action)
           ? await fetch(API_URL + '?action=' + encodeURIComponent(action) + queryString(payload), { method: 'GET', cache: 'no-store' })
-          : await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action, payload }) });
+          : await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ action, payload, token: currentUser.sessionToken }) });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         const result = await response.json();
         setConnectionStatus(true);
@@ -1973,6 +2003,7 @@
 
     async function doLogout() {
       if (!await confirmExitEdit('ออกจากระบบ')) return;
+      if (currentUser.sessionToken) api('logout').catch(() => {});
       currentUser = {};
       selectedTadika = null;
       document.getElementById('reportCenter').value = '';
@@ -3344,7 +3375,7 @@
       try {
         const r = await api('chat', m);
         document.getElementById(id).remove();
-        b.innerHTML += `<div class="msg-bot">${renderChatReply(r.reply || '')}</div>`;
+        b.innerHTML += `<div class="msg-bot">${renderChatReply(r.reply || (r.code === 'AUTH_REQUIRED' ? 'กรุณาเข้าสู่ระบบก่อนใช้ผู้ช่วย AI' : r.message || ''))}</div>`;
       } catch (e) {
         document.getElementById(id).innerText = 'เครือข่ายขัดข้อง';
       }

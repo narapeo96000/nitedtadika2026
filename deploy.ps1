@@ -22,6 +22,8 @@ if (-not $m) { throw "ไม่พบ inline app script ใน index.html" }
 $tmp = Join-Path $env:TEMP "deploy_check.js"
 $m.Groups[1].Value | Set-Content $tmp -Encoding UTF8
 node --check $tmp; if ($LASTEXITCODE -ne 0) { throw "index.html JS syntax ผิด!" }
+node --check "$Root\apps-script\auth.js"; if ($LASTEXITCODE -ne 0) { throw "auth.js syntax ผิด!" }
+node "$Root\tests\auth_api_test.cjs"; if ($LASTEXITCODE -ne 0) { throw "ทดสอบสิทธิ์ API ไม่ผ่าน!" }
 node --check "$Root\apps-script\รหัส.js"; if ($LASTEXITCODE -ne 0) { throw "รหัส.js syntax ผิด!" }
 Write-Host "Syntax ผ่านเรียบร้อย" -ForegroundColor Green
 

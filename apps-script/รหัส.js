@@ -22,44 +22,31 @@ function getDataSheet(type) { return type === TYPE_PONDOK ? SHEET_DATA_PONDOK : 
 // โครงสร้างใหม่ของชีต DATA (15 คอลัมน์ รองรับการประเมิน 4 ด้าน + สรุป)
 const DATA_HEADERS = ['Timestamp', 'ID ศูนย์', 'ชื่อศูนย์', 'ประเภทการประเมิน', 'คะแนนแบบ1', 'คะแนนแบบ2', 'คะแนนแบบ3', 'คะแนนแบบ4', 'รวม/150', 'ร้อยละ', 'ระดับ', 'รายละเอียด', 'ผู้นิเทศ', 'ผู้แก้ไขล่าสุด', 'แก้ไขครั้งล่าสุด'];
 
+// ตอบเป็นข้อความเท่านั้น ห้ามกลับไปใช้ HtmlService: หน้า HTML ของ Apps Script เปิดให้ผู้เข้าชม
+// เรียกฟังก์ชันใดก็ได้ในโปรเจกต์ผ่าน google.script.run โดยไม่ผ่านการตรวจสิทธิ์ใน doPost
 function doGet(e) {
   // GET API สำหรับข้อมูลอ่านอย่างเดียว: /exec?action=getTadikaList
   if (e && e.parameter && e.parameter.action) {
     try {
       const action = String(e.parameter.action || '').trim();
-      let payload = e.parameter.payload || '';
-      if (payload) {
-        try { payload = JSON.parse(payload); } catch (_) {}
-      } else if (e.parameter.id) {
-        payload = e.parameter.id;
-      } else if (e.parameter.username) {
-        payload = { username: e.parameter.username };
-      } else {
-        payload = {};
+      // GET เปิดเฉพาะข้อมูลสาธารณะ (รหัสผ่านและ token ห้ามอยู่ใน URL)
+      if (['getTadikaList', 'getStats'].indexOf(action) < 0) {
+        return jsonResponse({ success: false, message: 'GET รองรับเฉพาะข้อมูลสาธารณะ' });
       }
-      return jsonResponse(routeAction(action, payload));
+      return jsonResponse(routeAction(action, {}, ''));
     } catch (error) {
       return jsonResponse({ success: false, message: error.message });
     }
   }
 
-  return HtmlService.createHtmlOutput(
-    '<!DOCTYPE html><html lang="th"><head><meta charset="UTF-8">' +
-    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
-    '<title>ระบบนิเทศออนไลน์จังหวัดนราธิวาส</title>' +
-    '<style>body{font-family:"Sarabun",sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#ecfdf5;color:#065f46}.box{text-align:center;background:#fff;padding:48px;border-radius:16px;box-shadow:0 10px 30px rgba(0,0,0,.08)}a{display:inline-block;margin-top:16px;padding:12px 24px;background:#059669;color:#fff;text-decoration:none;border-radius:10px}</style>' +
-    '</head><body><div class="box">' +
-    '<h1>🕌 ระบบนิเทศออนไลน์จังหวัดนราธิวาส</h1>' +
-    '<p>บริการนี้เป็น API ของระบบนิเทศออนไลน์ตาดีกา</p>' +
-    '<p style="color:#64748b;font-size:14px">หน้าเว็บหลักถูกเปิดใช้งานผ่านหน้าจอระบบแยกต่างหาก</p>' +
-    '</div></body></html>'
-  );
+  return ContentService.createTextOutput('API ระบบนิเทศออนไลน์ตาดีกา จังหวัดนราธิวาส')
+    .setMimeType(ContentService.MimeType.TEXT);
 }
 
 function doPost(e) {
   try {
     const req = JSON.parse(e.postData.contents);
-    return jsonResponse(routeAction(req.action, req.payload));
+    return jsonResponse(routeAction(req.action, req.payload, req.token));
   } catch (error) {
     return jsonResponse({ success: false, message: error.message });
   }
@@ -71,161 +58,36 @@ function jsonResponse(value) {
 }
 
 // จุดรวม routing เดียวกันสำหรับ GET และ POST เพื่อป้องกันพฤติกรรมของ API ไม่ตรงกัน
-function routeAction(action, payload) {
-  action = String(action || '').trim();
-  if (action === 'login') return loginUser(payload || {});
-  if (action === 'register') return registerUser(payload || {});
-  if (action === 'getTadikaList') return getTadikaList();
-  if (action === 'getStats') return getStats();
-  if (action === 'getUsers') return getUsers(payload || {});
-  if (action === 'setUserStatus') return setUserStatus(payload || {});
-  if (action === 'addTadika') return addTadika(payload || {});
-  if (action === 'getTadikaData') return getTadikaData(payload);
-  if (action === 'getEvaluations') return getEvaluations(payload);
-  if (action === 'deleteEvaluation') return deleteEvaluation(payload || {});
-  if (action === 'getReportEvaluations') return getReportEvaluations(payload || {});
-  if (action === 'generateReportAI') return generateReportAI(payload || {});
-  if (action === 'saveEvaluation') return saveEvaluation(payload || {});
-  if (action === 'savePin') return savePin(payload || {});
-  if (action === 'chat') return processChatbot(payload);
-  return { success: false, message: 'ไม่รองรับ action: ' + action };
+function routeAction(action, payload, token) {
+  if (action === 'logout') return logoutUser_(token);
+  return dispatchSecure_(apiRoutes_(token), action, payload, token);
 }
 
-const USERS_HEADERS = ['Username','Password','ชื่อ-นามสกุล','เบอร์โทร','สถานะ','บทบาท'];
-
-// --- เตรียมชีต USERS ให้มีคอลัมน์ สถานะ/บทบาท + สร้างบัญชี admin ถ้ายังไม่มี ---
-function ensureUsersSheet() {
-  const ss = SpreadsheetApp.openById(SHEET_ID);
-  let sheet = ss.getSheetByName(SHEET_USERS);
-  if(!sheet) {
-    sheet = ss.insertSheet(SHEET_USERS);
-    sheet.getRange(1, 1, 1, USERS_HEADERS.length).setValues([USERS_HEADERS]);
-    sheet.appendRow(['admin','admin123','ผู้ดูแลระบบ','-','ใช้งาน','ผู้ดูแลระบบ']);
-    return sheet;
-  }
-  const head = sheet.getRange(1, 1, 1, sheet.getLastColumn() || 1).getValues()[0];
-  if(String(head[0]).trim() !== 'Username' || String(head[4] || '').trim() !== 'สถานะ') {
-    sheet.getRange(1, 1, 1, USERS_HEADERS.length).setValues([USERS_HEADERS]);
-  }
-  const lastRow = sheet.getLastRow();
-  let hasAdmin = false;
-  if(lastRow >= 1) {
-    const rows = sheet.getRange(1, 1, lastRow, 6).getValues();
-    for(let i = 1; i < rows.length; i++) {
-      const u = String(rows[i][0]).trim();
-      if(u === '') continue;
-      if(u.toLowerCase() === 'admin') hasAdmin = true;
-      if(String(rows[i][4] || '').trim() === '') sheet.getRange(i + 1, 5).setValue('ใช้งาน');
-      if(String(rows[i][5] || '').trim() === '') {
-        sheet.getRange(i + 1, 6).setValue(u.toLowerCase() === 'admin' ? 'ผู้ดูแลระบบ' : 'ผู้ใช้');
-      }
-    }
-  }
-  if(!hasAdmin) sheet.appendRow(['admin','admin123','ผู้ดูแลระบบ','-','ใช้งาน','ผู้ดูแลระบบ']);
-  return sheet;
-}
-
-// --- ตรวจสอบ Login (ต้องมีสถานะ = ใช้งาน จึงจะเข้าได้) ---
-function loginUser(data) {
-  const sheet = ensureUsersSheet();
-  const rows = sheet.getDataRange().getValues();
-  const inputUser = String(data.username).trim();
-  const inputPass = String(data.password).trim();
-
-  for(let i = 1; i < rows.length; i++) {
-    let sheetUser = String(rows[i][0]).trim();
-    let sheetPass = String(rows[i][1]).trim();
-
-    if(sheetUser === inputUser && sheetPass === inputPass) {
-      const status = String(rows[i][4] || '').trim() || 'ใช้งาน';
-      const role = String(rows[i][5] || '').trim() || (sheetUser.toLowerCase() === 'admin' ? 'ผู้ดูแลระบบ' : 'ผู้ใช้');
-      if(status === 'รออนุมัติ') {
-        return { success: false, message: 'บัญชีของคุณยังรอการอนุมัติจากผู้ดูแลระบบ กรุณารอผู้ดูแลระบบอนุมัติก่อนเข้าสู่ระบบ' };
-      }
-      if(status === 'ระงับ') {
-        return { success: false, message: 'บัญชีของคุณถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ' };
-      }
-      return {
-        success: true,
-        userData: { username: sheetUser, fname: rows[i][2], tel: rows[i][3], role: role, status: status,
-          sessionToken: createReportSession(sheetUser, role) }
-      };
-    }
-  }
+// สิทธิ์ของแต่ละ action (ตรวจใน auth.js) — เพิ่ม action ใหม่ต้องระบุ access เสมอ
+function apiRoutes_(token) {
+  // ฟังก์ชันกลุ่มรายงาน/ลบ/เพิ่มศูนย์ตรวจ sessionToken ใน payload ซ้ำอีกชั้น
+  const withToken = p => Object.assign({}, p, { sessionToken: token });
   return {
-    success: false,
-    message: "Username หรือ Password ไม่ถูกต้อง"
+    login: { access: 'public', run: p => loginUser(p) },
+    register: { access: 'public', run: p => registerUser(p) },
+    getTadikaList: { access: 'public', run: () => getTadikaList() },
+    getStats: { access: 'public', run: () => getStats() },
+
+    getTadikaData: { access: 'user', run: p => getTadikaData(p) },
+    getEvaluations: { access: 'user', run: p => getEvaluations(p) },
+    addTadika: { access: 'user', run: p => addTadika(withToken(p)) },
+    deleteEvaluation: { access: 'user', run: p => deleteEvaluation(withToken(p)) },
+    getReportEvaluations: { access: 'user', run: p => getReportEvaluations(withToken(p)) },
+    generateReportAI: { access: 'user', run: p => generateReportAI(withToken(p)) },
+    saveEvaluation: { access: 'user', run: (p, user) => saveEvaluation(p || {}, user) },
+    savePin: { access: 'user', run: p => savePin(p || {}) },
+    chat: { access: 'user', run: p => processChatbot(p) },
+
+    getUsers: { access: 'admin', run: () => listUsers_() },
+    setUserStatus: { access: 'admin', run: p => changeUserStatus_(p) }
   };
 }
 
-// --- สมัครสมาชิกใหม่ (บันทึกสถานะ = รออนุมัติ รอผู้ดูแลระบบ) ---
-function registerUser(data) {
-  const sheet = ensureUsersSheet();
-  const rows = sheet.getDataRange().getValues();
-  const u = String(data.username).trim();
-  const p = String(data.password).trim();
-  const f = String(data.fname).trim();
-  const tel = String(data.tel || '').trim();
-
-  if(!u || !p || !f) return {success: false, message: "กรอกข้อมูลไม่ครบถ้วน (ต้องมี Username, Password และชื่อ-นามสกุล)"};
-
-  for(let i = 1; i < rows.length; i++) {
-    if(String(rows[i][0]).trim().toLowerCase() === u.toLowerCase()) {
-      return {success: false, message: "Username นี้ถูกใช้งานแล้ว กรุณาใช้ชื่ออื่น"};
-    }
-  }
-
-  sheet.appendRow([u, p, f, tel, 'รออนุมัติ', 'ผู้ใช้']);
-  return {success: true, message: "สมัครสมาชิกเรียบร้อย!<br>บัญชีของคุณ<b>รอการอนุมัติจากผู้ดูแลระบบ</b> จึงจะเข้าสู่ระบบได้"};
-}
-
-// --- ผู้ดูแลระบบ: ดึงรายชื่อผู้ใช้ทั้งหมด ---
-function getUsers(data) {
-  const sheet = ensureUsersSheet();
-  const rows = sheet.getDataRange().getValues();
-  const admin = String(data.username || '').trim();
-  let isAdmin = false;
-  for(let i = 1; i < rows.length; i++) {
-    if(String(rows[i][0]).trim() === admin && String(rows[i][5] || '').trim() === 'ผู้ดูแลระบบ') { isAdmin = true; break; }
-  }
-  if(!isAdmin) return {success: false, message: 'ไม่มีสิทธิ์ใช้งาน (เฉพาะผู้ดูแลระบบ)'};
-  const list = [];
-  for(let i = 1; i < rows.length; i++) {
-    if(String(rows[i][0]).trim() === '') continue;
-    list.push({
-      row: i + 1,
-      username: rows[i][0],
-      fname: rows[i][2],
-      tel: rows[i][3],
-      status: String(rows[i][4] || '').trim() || 'ใช้งาน',
-      role: String(rows[i][5] || '').trim() || 'ผู้ใช้'
-    });
-  }
-  return {success: true, data: list};
-}
-
-// --- ผู้ดูแลระบบ: อนุมัติ / ระงับ / เปิดใช้งานบัญชี ---
-function setUserStatus(data) {
-  const sheet = ensureUsersSheet();
-  const rows = sheet.getDataRange().getValues();
-  const admin = String(data.admin || '').trim();
-  const target = String(data.username || '').trim();
-  const status = String(data.status || '').trim();
-
-  let isAdmin = false, targetRow = -1;
-  for(let i = 1; i < rows.length; i++) {
-    const u = String(rows[i][0]).trim();
-    if(u === admin && String(rows[i][5] || '').trim() === 'ผู้ดูแลระบบ') isAdmin = true;
-    if(u === target) targetRow = i + 1;
-  }
-  if(!isAdmin) return {success: false, message: 'ไม่มีสิทธิ์ใช้งาน (เฉพาะผู้ดูแลระบบ)'};
-  if(targetRow < 1) return {success: false, message: 'ไม่พบบัญชีผู้ใช้นี้'};
-  if(status === 'ใช้งาน' || status === 'ระงับ') {
-    sheet.getRange(targetRow, 5).setValue(status);
-    return {success: true, message: (status === 'ใช้งาน' ? '✅ เปิดใช้งาน' : '⛔ ระงับ') + 'บัญชี "' + target + '" เรียบร้อย'};
-  }
-  return {success: false, message: 'สถานะไม่ถูกต้อง'};
-}
 
 // --- ดึงรายชื่อศูนย์ตาดีกา/ศอม. จาก ADDR_TADEKA เท่านั้น ---
 function getTadikaList() {
@@ -588,16 +450,10 @@ function deleteEvaluation(payload) {
   return {success: true, message: 'ลบประวัติการนิเทศเรียบร้อยแล้ว'};
 }
 
-function createReportSession(username, role) {
-  const token = Utilities.getUuid() + Utilities.getUuid().replace(/-/g, '');
-  CacheService.getScriptCache().put('reportSession:' + token, JSON.stringify({ username: username, role: role }), 21600);
-  return token;
-}
-
 function getReportSession(payload) {
   const token = String((payload && payload.sessionToken) || '').trim();
   if (!token) return null;
-  const raw = CacheService.getScriptCache().get('reportSession:' + token);
+  const raw = CacheService.getScriptCache().get(SESSION_PREFIX + token);
   if (!raw) return null;
   try { return JSON.parse(raw); } catch (e) { return null; }
 }
@@ -662,17 +518,28 @@ function authorizeExternalRequest() {
 }
 
 // --- บันทึก/แก้ไขผลนิเทศ + อัปเดตข้อมูลศูนย์ (เลือกชีตตามประเภทตาดีกา/ปอเนาะ) ---
-function saveEvaluation(payload) {
+function saveEvaluation(payload, user) {
   const ss = SpreadsheetApp.openById(SHEET_ID);
-  const t = payload.tadikaData;
-  const e = payload.evalData;
+  const t = payload.tadikaData || {};
+  const e = payload.evalData || {};
   // ประเภทศูนย์: มาจากข้อมูลศูนย์ (เพิ่ม), หรือจากประวัติที่กำลังแก้ไข (แก้ไข)
   const type = (t && t.type) || (payload.editType && payload.editType.trim()) || TYPE_TADEKA;
   const dataType = (payload.editRow && !isNaN(payload.editRow) && payload.editType && payload.editType.trim())
     ? payload.editType.trim() : type;
 
-  // อัปเดตข้อมูลศูนย์ลงชีต ADDR ที่ตรงตามประเภท
+  if (![TYPE_TADEKA, TYPE_PONDOK].includes(type) || ![TYPE_TADEKA, TYPE_PONDOK].includes(dataType)) {
+    return {success: false, message: 'ประเภทศูนย์ไม่ถูกต้อง'};
+  }
+
+  // ตรวจทุกแถวที่จะเขียนก่อนเริ่มเขียน กันเขียนทับข้อมูลของศูนย์อื่น
   const addressSheet = ss.getSheetByName(getAddrSheet(type));
+  const isEdit = !!payload.editRow && !isNaN(payload.editRow);
+  if ((t.row && !rowMatchesId_(addressSheet, t.row, 1, t.id, type === TYPE_PONDOK ? 3 : 6)) ||
+      (isEdit && !rowMatchesId_(ss.getSheetByName(getDataSheet(dataType)), payload.editRow, 2, t.id, 2))) {
+    return {success: false, message: 'รายการนี้ไม่ตรงกับศูนย์ที่เลือก กรุณาโหลดข้อมูลใหม่'};
+  }
+
+  // อัปเดตข้อมูลศูนย์ลงชีต ADDR ที่ตรงตามประเภท
   if(addressSheet && t.row) {
     if (type === TYPE_PONDOK) {
       // ADDR_PONDOK: A รหัส, B ชื่อ, C ที่อยู่, D อำเภอ, E ตำบล, F โทร,
@@ -693,7 +560,7 @@ function saveEvaluation(payload) {
 
   // บันทึก/แก้ไขผลนิเทศลงชีต DATA ที่ตรงตามประเภท
   const dataSheet = ensureDataSheet(dataType);
-  const supervisor = String(payload.supervisor);
+  const supervisor = user.fname || user.username; // จาก session ไม่ใช้ชื่อที่หน้าเว็บส่งมา
   const now = new Date();
   const detailsJSON = JSON.stringify({
     answers: e.answers || {},
