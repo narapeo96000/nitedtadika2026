@@ -19,7 +19,7 @@ const PUBLIC = {
 const SYSTEMS = {
   school: { data: 'DATA_SCHOOL', addr: 'ADDR_SCHOOL', first: 2, del: 'deleteSchoolEvaluation', save: 'saveSchoolEvaluation', who: 12,
     entity: 'schoolData', evals: 'getSchoolEvaluations', delAccess: 'admin', delPayload: (id, row) => ({ id, row }) },
-  pondok: { data: 'DATA_PONDOK', addr: 'ADDR_PONDOK', first: 3, del: 'deletePondokEvaluation', save: 'savePondokEvaluation', who: 12,
+  pondok: { data: 'DATA_PONDOK', addr: 'ADDR_PONDOK', first: 3, header: ['รหัส', 'ชื่อปอเนาะ', 'ที่อยู่', 'อำเภอ', 'ตำบล', 'โทรศัพท์', 'จำนวนบุคลากร', 'จำนวนผู้เรียน', 'จำนวนผู้เรียนต่างชาติ', 'พิกัด'], del: 'deletePondokEvaluation', save: 'savePondokEvaluation', who: 12,
     entity: 'pondokData', evals: 'getEvaluations', delAccess: 'user', delPayload: (id, row) => ({ id, row }) },
   tadika: { data: 'DATA_TADEKA', addr: 'ADDR_TADEKA', first: 6, del: 'deleteEvaluation', save: 'saveEvaluation', who: 12,
     entity: 'tadikaData', evals: 'getEvaluations', delAccess: 'user', delPayload: (id, row) => ({ centerId: id, row, type: 'ตาดีกา' }) }
@@ -87,7 +87,7 @@ function setup() {
   const headers = vm.runInContext('DATA_HEADERS', ctx);
   const record = id => { const r = Array(15).fill(''); r[0] = new Date(0); r[1] = id; r[2] = 'ชื่อ ' + id; r[11] = '{}'; return r; };
   sheets[sys.data] = new Sheet(sys.data, [[...headers], record('A'), record('B')]);
-  sheets[sys.addr] = new Sheet(sys.addr, [...Array.from({ length: sys.first - 1 }, () => ['หัวตาราง']), ['A', 'เดิม A'], ['B', 'เดิม B']]);
+  sheets[sys.addr] = new Sheet(sys.addr, [...Array.from({ length: sys.first - 1 }, () => [...(sys.header || ['หัวตาราง'])]), ['A', 'เดิม A'], ['B', 'เดิม B']]);
   const call = (action, payload, token) =>
     JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify({ action, payload, token }) } }).content);
   const login = (username, password) => call('login', { username, password });
