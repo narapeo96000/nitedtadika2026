@@ -6,7 +6,7 @@ const path = require('node:path');
 const { installTemplates } = require('./report-fixtures.cjs');
 const root = path.join(__dirname, '..');
 const html = readFileSync(path.join(root, 'index.html'), 'utf8');
-const backend = readFileSync(path.join(root, 'apps-script/รหัส.js'), 'utf8');
+const backend = ['auth.js', 'รหัส.js'].map(f => readFileSync(path.join(root, 'apps-script', f), 'utf8')).join('\n');
 
 function server() {
   const readSheets = [];
