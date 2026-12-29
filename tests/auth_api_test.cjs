@@ -17,12 +17,12 @@ const PUBLIC = {
   tadika: ['getStats', 'getTadikaList', 'login', 'register']
 };
 const SYSTEMS = {
-  school: { data: 'DATA_SCHOOL', addr: 'ADDR_SCHOOL', first: 2, del: 'deleteSchoolEvaluation', save: 'saveSchoolEvaluation', who: 12,
-    entity: 'schoolData', evals: 'getSchoolEvaluations', delAccess: 'admin', delPayload: (id, row) => ({ id, row }) },
-  pondok: { data: 'DATA_PONDOK', addr: 'ADDR_PONDOK', first: 3, header: ['รหัส', 'ชื่อปอเนาะ', 'ที่อยู่', 'อำเภอ', 'ตำบล', 'โทรศัพท์', 'จำนวนบุคลากร', 'จำนวนผู้เรียน', 'จำนวนผู้เรียนต่างชาติ', 'พิกัด'], del: 'deletePondokEvaluation', save: 'savePondokEvaluation', who: 12,
-    entity: 'pondokData', evals: 'getEvaluations', delAccess: 'user', delPayload: (id, row) => ({ id, row }) },
-  tadika: { data: 'DATA_TADEKA', addr: 'ADDR_TADEKA', first: 6, del: 'deleteEvaluation', save: 'saveEvaluation', who: 12,
-    entity: 'tadikaData', evals: 'getEvaluations', delAccess: 'user', delPayload: (id, row) => ({ centerId: id, row, type: 'ตาดีกา' }) }
+  school: { data: 'DATA_SCHOOL', addr: 'ADDR_SCHOOL', first: 2, base: 'schoolBase', phone: 6, del: 'deleteSchoolEvaluation', save: 'saveSchoolEvaluation', who: 12,
+    entity: 'schoolData', evals: 'getSchoolEvaluations', delAccess: 'admin', delPayload: (id, row, timestamp) => ({ id, row, timestamp }) },
+  pondok: { data: 'DATA_PONDOK', addr: 'ADDR_PONDOK', first: 3, base: 'pondokBase', phone: 6, header: ['รหัส', 'ชื่อปอเนาะ', 'ที่อยู่', 'อำเภอ', 'ตำบล', 'โทรศัพท์', 'จำนวนบุคลากร', 'จำนวนผู้เรียน', 'จำนวนผู้เรียนต่างชาติ', 'พิกัด'], del: 'deletePondokEvaluation', save: 'savePondokEvaluation', who: 12,
+    entity: 'pondokData', evals: 'getEvaluations', delAccess: 'user', delPayload: (id, row, timestamp) => ({ id, row, timestamp }) },
+  tadika: { data: 'DATA_TADEKA', addr: 'ADDR_TADEKA', first: 6, base: 'tadikaBase', phone: 13, del: 'deleteEvaluation', save: 'saveEvaluation', who: 12,
+    entity: 'tadikaData', evals: 'getEvaluations', delAccess: 'user', delPayload: (id, row, timestamp) => ({ centerId: id, row, timestamp, type: 'ตาดีกา' }) }
 };
 
 class Sheet {
@@ -85,7 +85,7 @@ function setup() {
     ['newbie', 'new-pass', 'รอ', '083', 'รออนุมัติ', 'ผู้ใช้']
   ]);
   const headers = vm.runInContext('DATA_HEADERS', ctx);
-  const record = id => { const r = Array(15).fill(''); r[0] = new Date(0); r[1] = id; r[2] = 'ชื่อ ' + id; r[11] = '{}'; return r; };
+  const record = id => { const r = Array(15).fill(''); r[0] = new Date(id === 'A' ? 0 : 60000); r[1] = id; r[2] = 'ชื่อ ' + id; r[11] = '{}'; r[sys.who] = 'ผู้นิเทศ'; return r; };
   sheets[sys.data] = new Sheet(sys.data, [[...headers], record('A'), record('B')]);
   sheets[sys.addr] = new Sheet(sys.addr, [...Array.from({ length: sys.first - 1 }, () => [...(sys.header || ['หัวตาราง'])]), ['A', 'เดิม A'], ['B', 'เดิม B']]);
   const call = (action, payload, token) =>
@@ -173,33 +173,141 @@ function setup() {
   assert.equal(call('getUsers', {}, token).success, true);
 }
 
-// --- บันทึก/แก้ไข/ลบ: ใช้ชื่อจาก session และห้ามแตะแถวของสถานศึกษาอื่น
+// --- บันทึก/แก้ไข/ลบ
 {
-  const { sheets, sys, call, login } = setup();
+  const { ctx, sheets, sys, kind, call, login } = setup();
+  sheets.USERS.rows.push(['other', 'other-pass', 'คนอื่น', '084', 'ใช้งาน', 'ผู้ใช้']);
   const staff = login('staff', '12345678').userData.sessionToken;
+  const other = login('other', 'other-pass').userData.sessionToken;
   const boss = login('boss', 'boss-pass').userData.sessionToken;
   const data = sheets[sys.data], addr = sheets[sys.addr];
-  const save = (extra, entity) => call(sys.save, { supervisor: 'ปลอมชื่อ', evalData: { formType: 'x', level: 'ดี' }, [sys.entity]: { id: 'A', name: 'ใหม่', ...entity }, ...extra }, staff);
-  assert.equal(save({}).success, true);
-  assert.match(data.rows.at(-1)[sys.who], /^ผู้นิเทศ/);
-  assert(!JSON.stringify(data).includes('ปลอมชื่อ'));
-  const snapshot = JSON.stringify([data, addr]);
-  assert.equal(save({ editRow: 3 }).success, false, 'Row 3 belongs to B');
-  assert.equal(save({ editRow: 1 }).success, false);
-  assert.equal(JSON.stringify([data, addr]), snapshot);
-  save({ editRow: 2 }, { row: sys.first + 1 }); // แถวทะเบียนเป็นของ B
-  assert.equal(addr.rows[sys.first][1], 'เดิม B', 'Address row of another institution is untouched');
-  assert.equal(save({ editRow: 2 }, { row: sys.first }).success, true);
+  const evalData = { formType: 'x', pct: 65, level: 'ดีมาก', answers: { a: 1 } };
+  const save = (extra = {}, entity = {}, token = staff, ev = {}) =>
+    call(sys.save, { supervisor: 'ปลอมชื่อ', evalData: { ...evalData, ...ev }, [sys.entity]: { id: 'A', name: 'เดิม A', ...entity }, ...extra }, token);
+  const list = (id, token = staff) => call(sys.evals, id, token).data;
+  const stamp = row => ctx.formatDate(data.rows[row - 1][0]);
+  const snap = () => JSON.stringify([data, addr]);
 
-  assert.equal(call(sys.evals, 'A', staff).success, true);
-  const del = (id, row, token) => call(sys.del, sys.delPayload(id, row), token);
+  // บันทึกใหม่: ผู้นิเทศจาก session, ระดับคิดที่เซิร์ฟเวอร์, ส่งซ้ำไม่เพิ่มแถว
+  const requestId = 'req-00000001';
+  assert.equal(save({ requestId }).success, true);
+  assert.equal(data.rows.length, 4);
+  assert.match(data.rows[3][sys.who], /^ผู้นิเทศ/);
+  assert.equal(data.rows[3][10], 'ดี', 'Level follows the percentage, not the client');
+  assert(!JSON.stringify(data).includes('ปลอมชื่อ'));
+  assert.equal(save({ requestId }).duplicate, true);
+  assert.equal(save({}).duplicate, true, 'Same content pressed again without a request id');
+  assert.equal(save({ requestId }, {}, staff, { pct: 30, answers: { a: 2 } }).success, true);
+  assert.equal(data.rows.length, 4, 'A retry with changed answers updates the row it created');
+  assert.equal(data.rows[3][10], 'ต้องปรับปรุง');
+  assert.equal(save({ requestId: 'req-00000002' }, {}, staff, { formType: 'y' }).success, true);
+  assert.equal(data.rows.length, 5);
+  assert.equal(save({ requestId }, {}, other).success, true);
+  assert.equal(data.rows.length, 6, 'A request id only matches its own user');
+  data.rows.length = 4;
+
+  // ตรวจข้อมูลก่อนเขียน
+  let before = snap();
+  assert.equal(save({}, { id: 'ไม่มีจริง' }).success, false);
+  assert.equal(save({}, { id: '' }).success, false);
+  assert.equal(call(sys.save, {}, staff).success, false);
+  for (const bad of [{ pct: 999 }, { pct: -1 }, { pct: 'abc' }, { totalScore: 'x' }, { formType: '' }]) assert.equal(save({}, {}, staff, bad).success, false, JSON.stringify(bad));
+  assert.equal(snap(), before, 'Rejected saves write nothing');
+  save({}, { name: 'เดิม A' }, staff, { formType: '=IMPORTXML("x")' });
+  assert.equal(data.raw[3][0], "'", 'User text is never a formula');
+  data.rows.length = 4;
+
+  // แก้ไข: ต้องมีเวลาบันทึก, หาแถวที่เลื่อนได้, คงผู้นิเทศและเวลาเดิม
+  before = snap();
+  assert.equal(save({ editRow: 2 }).code, 'RECORD_CHANGED', 'Old pages without a timestamp must reload');
+  assert.equal(save({ editRow: 3, editTimestamp: '2000-01-01 00:00:00' }).code, 'RECORD_CHANGED');
+  assert.equal(save({ editRow: 1, editTimestamp: 'Timestamp' }).success, false);
+  assert.equal(save({ editRow: 2, editTimestamp: stamp(2) }, {}, other).code, 'NOT_OWNER');
+  assert.equal(snap(), before);
+  const created = data.rows[1][0];
+  assert.equal(save({ editRow: 2, editTimestamp: stamp(2) }, {}, boss, { pct: 90 }).success, true);
+  assert.equal(data.rows[1][sys.who], 'ผู้นิเทศ', 'Original author stays');
+  assert.equal(data.rows[1][0], created);
+  assert.equal(data.rows[1][9], 90);
+  assert.equal(list('A').find(h => h.pct === 90).canEdit, true);
+  assert.equal(list('A', other).find(h => h.pct === 90).canEdit, false);
+
+  // แถวเลื่อนเพราะมีคนลบแถวบน: เลขแถวเดิมต้องไม่โดนรายการอื่น
+  data.rows.splice(1, 0, [new Date(5000), 'A', 'แทรก', ...Array(9).fill(''), 'คนอื่น', '', '']);
+  const bStamp = stamp(4);
+  assert.equal(save({ editRow: 3, editTimestamp: bStamp }, { id: 'B', name: 'เดิม B' }, staff, { pct: 77 }).success, true);
+  assert.equal(data.rows[3][9], 77);
+  assert.equal(data.rows[2][9], 90, 'The row now at the old position is untouched');
+
+  // ทะเบียน: เขียนเฉพาะช่องที่ผู้ใช้เปลี่ยน
+  const a = addr.rows[sys.first - 1], b = addr.rows[sys.first];
+  a[sys.phone - 1] = '0731111111';
+  save({ requestId: 'req-00000003' }, { row: sys.first + 1, name: 'ชื่อใหม่' }, staff, { answers: { a: 3 } });
+  assert.equal(b[1], 'เดิม B', 'Register row of another institution is untouched');
+  assert.equal(a[sys.phone - 1], '0731111111', 'Missing fields are never blanked');
+  save({ requestId: 'req-00000004', [sys.base]: { name: 'ชื่อเก่า', phone: '0730000000' } }, { name: 'ชื่อเก่า', phone: '0730000000' }, staff, { answers: { a: 4 } });
+  assert.equal(a[sys.phone - 1], '0731111111', 'Unchanged fields do not overwrite a colleague');
+  save({ requestId: 'req-00000005', [sys.base]: { phone: '0731111111' } }, { phone: '0732222222' }, staff, { answers: { a: 5 } });
+  assert.equal(a[sys.phone - 1], '0732222222', 'Leading zero survives');
+  save({ requestId: 'req-00000006', [sys.base]: { phone: '0732222222' } }, { phone: '' }, staff, { answers: { a: 6 } });
+  assert.equal(a[sys.phone - 1], '', 'A field can still be cleared on purpose');
+
+  // ลบ
+  const del = (id, row, ts, token) => call(sys.del, sys.delPayload(id, row, ts), token);
   const count = data.rows.length;
-  if (sys.delAccess === 'admin') assert.equal(del('A', 2, staff).code, 'FORBIDDEN');
-  assert.equal(del('A', 3, boss).success, false, 'Row and institution must match');
-  assert.equal(del('', 2, boss).success, false);
+  if (sys.delAccess === 'admin') assert.equal(del('A', 3, stamp(3), staff).code, 'FORBIDDEN');
+  else assert.equal(del('A', 3, stamp(3), other).code, 'NOT_OWNER');
+  assert.equal(del('B', 3, stamp(3), boss).success, false, 'Row and institution must match');
+  assert.equal(del('', 2, stamp(2), boss).success, false);
+  assert.equal(del('A', 3, undefined, boss).success, false);
   assert.equal(data.rows.length, count);
-  assert.equal(del('A', 2, sys.delAccess === 'admin' ? boss : staff).success, true);
+  assert.equal(del('A', 99, stamp(3), sys.delAccess === 'admin' ? boss : staff).success, true, 'Finds the record by its timestamp');
   assert.equal(data.rows.length, count - 1);
+  assert(!data.rows.some(r => r[9] === 90));
+
+  // ชีตถูกล็อกโดยคำขออื่น
+  ctx.LockService.getScriptLock = () => ({ tryLock: () => false, releaseLock() { throw new Error('not held'); } });
+  assert.equal(save({}).code, 'BUSY');
+
+  // ข้อผิดพลาดภายในไม่เปิดเผยรายละเอียด
+  ctx.console = { error() {} };
+  ctx.SpreadsheetApp.openById = () => { throw new Error('secret-internal-detail'); };
+  assert(!/secret-internal/.test(JSON.stringify(call('login', { username: 'boss', password: 'boss-pass' }))));
+
+  // หน้าสาธารณะของตาดีกาไม่มีข้อมูลส่วนบุคคลของประธานศูนย์
+  if (kind === 'tadika') {
+    const fresh = setup();
+    fresh.sheets.ADDR_TADEKA.rows[5] = ['A', 'จดทะเบียน', 'มัสยิด', 'ศูนย์', 'ชื่อประธาน', 'วุฒิสามัญ', 'วุฒิศาสนา', '', '', '', '', '', '0899999999'];
+    assert(!/ชื่อประธาน|วุฒิ|0899999999/.test(JSON.stringify(fresh.call('getTadikaList'))));
+    fresh.sheets.DATA_TADEKA.rows[1][9] = 80;
+    assert.equal(fresh.call('getStats').data.avgPct, 80, 'Blank percentages do not pull the average down');
+  }
+
+  // แบบระดับพื้นที่ (เฉพาะระบบเอกชน)
+  if (kind === 'school') {
+    const f = setup();
+    f.sheets.USERS.rows.push(['other', 'other-pass', 'คนอื่น', '084', 'ใช้งาน', 'ผู้ใช้']);
+    const me = f.login('staff', '12345678').userData.sessionToken, him = f.login('other', 'other-pass').userData.sessionToken;
+    const area = (action, extra, token = me, details = {}) => f.call(action, { id: 'A', name: 'โรงเรียน', details: { visitDate: '2026-01-15', ratings: { 1: '2' }, _meta: { owner: 'boss' }, ...details }, ...extra }, token);
+    assert.equal(area('saveAreaEvaluation', { requestId: 'area-0001' }).success, true);
+    assert.equal(area('saveAreaEvaluation', { requestId: 'area-0001' }).duplicate, true);
+    const rows = f.sheets.AREA_EVALUATIONS.rows;
+    assert.equal(rows.length, 2);
+    assert.equal(JSON.parse(rows[1][5])._meta.owner, 'staff', 'Owner comes from the session');
+    for (const bad of [{ visitDate: '' }, { visitDate: '2568-01-15' }, { visitDate: '2999-01-15' }, { visitDate: '2026-02-31' }, { ratings: { 1: '9' } }, { ratings: { 99: '1' } }, { ratings: {} }]) {
+      assert.equal(area('saveAreaEvaluation', {}, me, bad).success, false, JSON.stringify(bad));
+    }
+    const when = f.ctx.formatDate(rows[1][0]), first = rows[1][0], who = rows[1][4];
+    assert.equal(area('updateAreaEvaluation', { editRow: 2, editTimestamp: when }, him).code, 'NOT_OWNER');
+    assert.equal(area('updateAreaEvaluation', { editRow: 2 }).code, 'RECORD_CHANGED');
+    const bossToken = f.login('boss', 'boss-pass').userData.sessionToken;
+    assert.equal(area('updateAreaEvaluation', { editRow: 2, editTimestamp: when }, bossToken, { ratings: { 1: '1' } }).success, true);
+    assert.equal(rows[1][0], first); assert.equal(rows[1][4], who);
+    assert.equal(JSON.parse(rows[1][5]).ratings[1], '1');
+    assert.equal(f.call('deleteAreaEvaluation', { id: 'A', row: 2, timestamp: when }, him).code, 'NOT_OWNER');
+    assert.equal(f.call('deleteAreaEvaluation', { id: 'A', row: 2, timestamp: when }, me).success, true);
+    assert.equal(rows.length, 1);
+  }
 }
 
 // --- ไฟล์หลักฐาน (เฉพาะระบบเอกชน)

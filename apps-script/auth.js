@@ -246,6 +246,167 @@ function rowMatchesId_(sheet, row, column, id, firstRow) {
     String(sheet.getRange(row, column).getValue()).trim() === id;
 }
 
+// ---------- เขียนข้อมูลอย่างปลอดภัย (บันทึก/แก้ไข/ลบ/แก้ทะเบียน) ----------
+const RECORD_GONE = { success: false, code: 'RECORD_CHANGED', message: 'ไม่พบรายการนี้ในตำแหน่งเดิม อาจถูกลบหรือแก้ไขไปแล้ว กรุณาโหลดประวัติใหม่' };
+const NOT_OWNER = { success: false, code: 'NOT_OWNER', message: 'แก้ไขหรือลบได้เฉพาะผู้บันทึกรายการนี้หรือผู้ดูแลระบบ' };
+const SAME_CONTENT_SECONDS = 600; // เนื้อหาเดิมทุกตัวอักษรจากคนเดิมภายในเวลานี้ ถือเป็นการกดซ้ำ
+
+function serverError_(error) {
+  console.error(error && error.stack || String(error));
+  return { success: false, code: 'SERVER_ERROR', message: 'ระบบขัดข้องชั่วคราว กรุณาลองใหม่ หากยังพบปัญหาให้แจ้งผู้ดูแลระบบ' };
+}
+
+// ให้เขียนชีตทีละคำขอ เลขแถวที่ตรวจแล้วจึงไม่เลื่อนระหว่างเขียน
+function withWriteLock_(fn) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) return { success: false, code: 'BUSY', message: 'มีผู้ใช้อื่นกำลังบันทึกข้อมูล กรุณาลองอีกครั้ง' };
+  try {
+    const result = fn();
+    SpreadsheetApp.flush();
+    return result;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// แถวทะเบียนของรหัสนี้ (0 = ไม่มี) ใช้เลขแถวจากหน้าเว็บก่อนถ้ายังตรง เพราะทะเบียนอาจมีรหัสซ้ำ
+function findIdRow_(sheet, column, firstRow, id, hintRow) {
+  id = String(id == null ? '' : id).trim();
+  if (!sheet || !id || sheet.getLastRow() < firstRow) return 0;
+  if (hintRow && rowMatchesId_(sheet, hintRow, column, id, firstRow)) return Number(hintRow);
+  const ids = sheet.getRange(firstRow, column, sheet.getLastRow() - firstRow + 1, 1).getValues();
+  const index = ids.findIndex(r => String(r[0]).trim() === id);
+  return index < 0 ? 0 : index + firstRow;
+}
+
+// แถวผลนิเทศระบุด้วยรหัส + เวลาบันทึก (คอลัมน์ A,B) เลขแถวเป็นเพียงจุดเริ่มค้นหา เพราะเลื่อนได้เมื่อมีการลบ
+function findRecordRow_(sheet, id, row, timestamp) {
+  id = String(id == null ? '' : id).trim();
+  if (!sheet || !id || timestamp === undefined || timestamp === null || sheet.getLastRow() < 2) return 0;
+  timestamp = String(timestamp).trim();
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
+  const matches = r => !!r && String(r[1]).trim() === id && formatDate(r[0]) === timestamp;
+  if (matches(rows[Number(row) - 2])) return Number(row);
+  if (!timestamp) return 0;
+  const found = rows.map((r, i) => matches(r) ? i + 2 : 0).filter(Boolean);
+  return found.length === 1 ? found[0] : 0;
+}
+
+function parseDetails_(json) {
+  try { return JSON.parse(json || '{}') || {}; } catch (e) { return {}; }
+}
+
+// ผู้บันทึก = _meta.owner ส่วนข้อมูลเดิมที่ไม่มีให้เทียบชื่อผู้นิเทศ
+function canEditRecord_(user, supervisor, details) {
+  if (!user) return false;
+  if (user.role === ROLE_ADMIN) return true;
+  const meta = details && details._meta;
+  if (meta && meta.owner) return meta.owner === user.username;
+  const name = String(supervisor || '').trim();
+  return !!name && [user.fname, user.username, supervisorLabel_(user)].some(v => String(v || '').trim() === name);
+}
+
+// หาแถวที่คำขอนี้เคยบันทึกสำเร็จแล้ว (หน้าเว็บไม่ได้รับคำตอบจึงส่งซ้ำ)
+// คืน null หรือ { row, same } — same = เนื้อหาเหมือนเดิม ไม่ต้องเขียนอีก
+function findSavedRow_(sheet, id, user, requestId, details, detailsColumn, formType) {
+  if (sheet.getLastRow() < 2) return null;
+  const content = JSON.stringify(Object.assign({}, details, { _meta: undefined }));
+  const rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, detailsColumn).getValues();
+  const now = Date.now();
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (String(r[1]).trim() !== id) continue;
+    const saved = parseDetails_(r[detailsColumn - 1]);
+    const meta = saved._meta || {};
+    if (meta.owner !== user.username) continue;
+    const same = JSON.stringify(Object.assign({}, saved, { _meta: undefined })) === content &&
+      (formType === undefined || String(r[3]) === String(formType));
+    if (requestId && meta.requestId === requestId) return { row: i + 2, same: same };
+    if (same && !meta.editedAt && now - new Date(r[0]).getTime() < SAME_CONTENT_SECONDS * 1000) return { row: i + 2, same: true };
+  }
+  return null;
+}
+
+function requestIdOf_(payload) {
+  const id = String(payload && payload.requestId || '');
+  return /^[A-Za-z0-9-]{8,64}$/.test(id) ? id : '';
+}
+
+// ข้อความที่จะลงเซลล์: ห้ามกลายเป็นสูตร วันที่ หรือทำเลข 0 นำหน้าหาย
+function cellText_(value) {
+  const text = String(value == null ? '' : value).trim();
+  return text === '' ? '' : asText_(text);
+}
+
+// รหัสในแถวผลนิเทศใช้ชนิดเดียวกับทะเบียน (ตัวเลข/ข้อความ) เพื่อให้สูตรในชีตที่อ้างรหัสยังตรงกัน
+function registerId_(sheet, row, column) {
+  const id = sheet.getRange(row, column).getValue();
+  return typeof id === 'number' ? id : cellText_(id);
+}
+
+// '' = ไม่ได้กรอก, NaN = ไม่ถูกต้อง
+function numberIn_(value, max) {
+  const text = String(value == null ? '' : value).replace(/,/g, '').trim();
+  if (text === '') return '';
+  const n = Number(text);
+  return Number.isFinite(n) && n >= 0 && n <= max ? n : NaN;
+}
+
+// ตรวจผลประเมินและคิดระดับจากร้อยละที่เซิร์ฟเวอร์ คืน { error } หรือ { scores, total, pct, level }
+function checkScores_(e, scoreKeys) {
+  if (!String(e.formType || '').trim()) return { error: 'ไม่พบแบบหรือครั้งที่นิเทศ กรุณาเลือกก่อนบันทึก' };
+  const scores = scoreKeys.map(key => numberIn_(e[key], 1000));
+  const total = numberIn_(e.totalScore, 1000), pct = numberIn_(e.pct, 100);
+  if (scores.concat(total, pct).some(n => typeof n === 'number' && isNaN(n))) return { error: 'คะแนนหรือร้อยละไม่ถูกต้อง (ร้อยละต้องอยู่ระหว่าง 0-100)' };
+  const unscored = ['ไม่ประเมิน', 'ยังไม่กรอก', 'ไม่นำมาพิจารณา'];
+  const level = unscored.indexOf(e.level) >= 0 && !pct ? e.level
+    : pct === '' ? '' : pct >= 80 ? 'ดีมาก' : pct >= 60 ? 'ดี' : pct >= 40 ? 'พอใช้' : 'ต้องปรับปรุง';
+  return { scores: scores, total: total, pct: pct, level: level };
+}
+
+function detailsTooLong_(json) {
+  return json.length > 49000 ? 'ข้อความที่กรอกยาวเกินที่ระบบเก็บได้ในหนึ่งรายการ กรุณาย่อข้อความ' : '';
+}
+
+// คืนข้อความผิดพลาด หรือ '' เมื่อใช้ได้
+function visitDateError_(value) {
+  const m = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return 'กรุณาระบุวันที่นิเทศ';
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (d.getUTCMonth() !== Number(m[2]) - 1 || Number(m[1]) < 2020) return 'วันที่นิเทศไม่ถูกต้อง';
+  if (Number(m[1]) > 2500) return 'ปีของวันที่นิเทศต้องเป็น ค.ศ.';
+  const today = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd').slice(0, 10);
+  return m[0] > today ? 'วันที่นิเทศต้องไม่เป็นวันในอนาคต' : '';
+}
+
+// แก้ทะเบียนเฉพาะช่องที่ผู้ใช้เปลี่ยนจริง (เทียบกับค่าที่หน้าเว็บโหลดไว้ใน base) จึงไม่ทับงานของคนอื่น
+// ไม่มี base (หน้าเว็บรุ่นเก่า): ไม่ยอมให้ค่าว่างลบข้อมูลเดิม
+// columns: { ช่อง: เลขคอลัมน์ }, numeric: ช่องที่เป็นจำนวน, คืน { error } หรือ { cells: [[คอลัมน์, ค่า]] }
+function registerChanges_(sheet, row, columns, numeric, next, base) {
+  const text = v => String(v == null ? '' : v).trim();
+  const width = Math.max.apply(null, Object.keys(columns).map(k => columns[k]));
+  const current = sheet.getRange(row, 1, 1, width).getValues()[0];
+  const cells = [];
+  for (const key of Object.keys(columns)) {
+    if (next[key] === undefined) continue;
+    const value = text(next[key]);
+    if (value === text(current[columns[key] - 1])) continue;
+    if (base ? base[key] === undefined || value === text(base[key]) : value === '') continue;
+    if (key === 'name' && !value) return { error: 'ชื่อสถานศึกษาต้องไม่ว่าง' };
+    if (value.length > 500) return { error: 'ข้อมูลสถานศึกษายาวเกินกำหนด' };
+    if (numeric.indexOf(key) >= 0) {
+      const n = numberIn_(value, 1000000);
+      if (typeof n === 'number' && isNaN(n)) return { error: 'จำนวนคนต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป' };
+      cells.push([columns[key], n]);
+    } else cells.push([columns[key], cellText_(value)]);
+  }
+  return { cells: cells };
+}
+
+function writeCells_(sheet, row, cells) {
+  cells.forEach(cell => sheet.getRange(row, cell[0]).setValue(cell[1]));
+}
+
 // ---------- รันจาก Apps Script Editor เท่านั้น ----------
 // รันครั้งเดียวจากระบบใดก็ได้ หลัง deploy ครบทั้งสามระบบ (รันซ้ำได้ ไม่ hash ซ้อน)
 // 1) แปลงรหัสผ่านข้อความทั้งหมดเป็น hash  2) ลบรหัสผ่านที่ค้างใน logfile_opec
