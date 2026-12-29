@@ -329,4 +329,13 @@ function setup() {
     assert.equal(ctx.deleteUpload({ id: 'f3', schoolId: 'A' }, boss).success, true);
   }
 }
+{
+  // บัญชีอำเภอเปลี่ยนชื่อที่แสดงแล้วยังต้องแก้บันทึกเดิมของตนได้ และแก้ของอำเภออื่นไม่ได้
+  const src = fs.readFileSync(path.join(__dirname, '../apps-script/auth.js'), 'utf8');
+  const can = new Function('ROLE_ADMIN', src.slice(src.indexOf('function canEditRecord_'), src.indexOf('}', src.indexOf("name.endsWith(' ('")) + 1) + ';return canEditRecord_;')('ผู้ดูแลระบบ');
+  const u = { username: 'สุไหงปาดี', fname: 'ผู้ใช้ อ.สุไหงปาดี', role: 'ผู้ใช้' };
+  for (const name of ['อำเภอสุุไหงปาดี', 'อำเภอสุไหงปาดี', 'สุไหงปาดี', 'ผู้ใช้ อ.สุไหงปาดี', 'อำเภอสุุไหงปาดี (สุไหงปาดี)']) assert.equal(can(u, name, {}), true, name);
+  for (const name of ['', 'อำเภอแว้ง', 'อำเภอแว้ง (แว้ง)', 'นาย ก']) assert.equal(can(u, name, {}), false, name);
+  assert.equal(can(u, 'อำเภอสุไหงปาดี', { _meta: { owner: 'แว้ง' } }), false);
+}
 console.log('PASS: auth gate, roles, sessions, lockout, password hashing, row ownership, uploads');

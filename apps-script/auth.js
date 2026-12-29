@@ -302,8 +302,12 @@ function canEditRecord_(user, supervisor, details) {
   if (user.role === ROLE_ADMIN) return true;
   const meta = details && details._meta;
   if (meta && meta.owner) return meta.owner === user.username;
-  const name = String(supervisor || '').trim();
-  return !!name && [user.fname, user.username, supervisorLabel_(user)].some(v => String(v || '').trim() === name);
+  // บันทึกเดิมเก็บเพียงชื่อที่แสดง ซึ่งบัญชีอำเภอเคยเปลี่ยนจาก "อำเภอX" เป็น "ผู้ใช้ อ.X"
+  // จึงเทียบกับ username ด้วย (ยุบสระอุซ้ำที่เคยพิมพ์เกิน)
+  const clean = v => String(v || '').trim().replace(/\u0E38{2,}/g, '\u0E38');
+  const name = clean(supervisor), username = clean(user.username);
+  if (!name) return false;
+  return [user.fname, username, 'อำเภอ' + username].some(v => clean(v) === name) || name.endsWith(' (' + username + ')');
 }
 
 // หาแถวที่คำขอนี้เคยบันทึกสำเร็จแล้ว (หน้าเว็บไม่ได้รับคำตอบจึงส่งซ้ำ)
