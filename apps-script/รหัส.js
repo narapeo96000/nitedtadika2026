@@ -35,7 +35,7 @@ function doGet(e) {
       }
       return jsonResponse(routeAction(action, {}, ''));
     } catch (error) {
-      return jsonResponse({ success: false, message: error.message });
+      return jsonResponse(serverError_(error));
     }
   }
 
@@ -48,7 +48,7 @@ function doPost(e) {
     const req = JSON.parse(e.postData.contents);
     return jsonResponse(routeAction(req.action, req.payload, req.token));
   } catch (error) {
-    return jsonResponse({ success: false, message: error.message });
+    return jsonResponse(serverError_(error));
   }
 }
 
@@ -65,22 +65,22 @@ function routeAction(action, payload, token) {
 
 // สิทธิ์ของแต่ละ action (ตรวจใน auth.js) — เพิ่ม action ใหม่ต้องระบุ access เสมอ
 function apiRoutes_(token) {
-  // ฟังก์ชันกลุ่มรายงาน/ลบ/เพิ่มศูนย์ตรวจ sessionToken ใน payload ซ้ำอีกชั้น
+  // ฟังก์ชันกลุ่มรายงาน/เพิ่มศูนย์ตรวจ sessionToken ใน payload ซ้ำอีกชั้น
   const withToken = p => Object.assign({}, p, { sessionToken: token });
   return {
     login: { access: 'public', run: p => loginUser(p) },
     register: { access: 'public', run: p => registerUser(p) },
-    getTadikaList: { access: 'public', run: () => getTadikaList() },
+    getTadikaList: { access: 'public', run: () => getTadikaList(true) },
     getStats: { access: 'public', run: () => getStats() },
 
     getTadikaData: { access: 'user', run: p => getTadikaData(p) },
-    getEvaluations: { access: 'user', run: p => getEvaluations(p) },
-    addTadika: { access: 'user', run: p => addTadika(withToken(p)) },
-    deleteEvaluation: { access: 'user', run: p => deleteEvaluation(withToken(p)) },
+    getEvaluations: { access: 'user', run: (p, user) => getEvaluations(p, user) },
+    addTadika: { access: 'user', run: p => withWriteLock_(() => addTadika(withToken(p))) },
+    deleteEvaluation: { access: 'user', run: (p, user) => withWriteLock_(() => deleteEvaluation(p || {}, user)) },
     getReportEvaluations: { access: 'user', run: p => getReportEvaluations(withToken(p)) },
     generateReportAI: { access: 'user', run: p => generateReportAI(withToken(p)) },
-    saveEvaluation: { access: 'user', run: (p, user) => saveEvaluation(p || {}, user) },
-    savePin: { access: 'user', run: p => savePin(p || {}) },
+    saveEvaluation: { access: 'user', run: (p, user) => withWriteLock_(() => saveEvaluation(p || {}, user)) },
+    savePin: { access: 'user', run: p => withWriteLock_(() => savePin(p || {})) },
     chat: { access: 'user', run: p => processChatbot(p) },
 
     getUsers: { access: 'admin', run: () => listUsers_() },
@@ -90,7 +90,8 @@ function apiRoutes_(token) {
 
 
 // --- ดึงรายชื่อศูนย์ตาดีกา/ศอม. จาก ADDR_TADEKA เท่านั้น ---
-function getTadikaList() {
+// isPublic: ตัดชื่อ วุฒิการศึกษา และเบอร์โทรของประธานศูนย์ออก (ผู้ที่เข้าสู่ระบบดูได้จาก getTadikaData)
+function getTadikaList(isPublic) {
   const ss = SpreadsheetApp.openById(SHEET_ID);
   const sheet = ss.getSheetByName(SHEET_ADDR_TADEKA);
   const list = [];
@@ -103,9 +104,9 @@ function getTadikaList() {
   const rows = sheet.getRange(startRow, 1, lastRow - startRow + 1, 22).getValues();
   for(let i = 0; i < rows.length; i++) {
     if(rows[i][0] == "") continue;
-    list.push({ id: rows[i][0], type: TYPE_TADEKA, status: rows[i][1], name: rows[i][3], mosque: rows[i][2], head: rows[i][4],
-      generalEducation: rows[i][5], religiousEducation: rows[i][6], foundedDate: rows[i][7], regNum: rows[i][8],
-      phone: rows[i][12], size: rows[i][13], teachers: { male: rows[i][14], female: rows[i][15], total: rows[i][16] },
+    const personal = isPublic ? {} : { head: rows[i][4], generalEducation: rows[i][5], religiousEducation: rows[i][6], phone: rows[i][12] };
+    list.push({ ...personal, id: rows[i][0], type: TYPE_TADEKA, status: rows[i][1], name: rows[i][3], mosque: rows[i][2],
+      foundedDate: rows[i][7], regNum: rows[i][8], size: rows[i][13], teachers: { male: rows[i][14], female: rows[i][15], total: rows[i][16] },
       students: { male: rows[i][17], female: rows[i][18], total: rows[i][19] }, foreignStudents: '',
       address: rows[i][9], subdist: rows[i][10], dist: rows[i][11], lat: rows[i][20], lng: rows[i][21] });
   }
@@ -141,15 +142,13 @@ function addTadika(payload) {
     }
   }
 
+  const counts = ['tMale', 'tFemale', 'tTotal', 'sMale', 'sFemale', 'sTotal', 'lat', 'lng'].map(key => numberIn_(data[key], 1000000));
+  if (counts.some(n => typeof n === 'number' && isNaN(n))) return {success: false, message: 'จำนวนคนหรือพิกัดต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป'};
   const row = Math.max(sheet.getLastRow() + 1, startRow);
   const values = [[
-    id, status, String(data.mosque || '').trim(), name, String(data.head || '').trim(),
-    String(data.eduSec || '').trim(), String(data.eduRel || '').trim(), String(data.foundedDate || '').trim(),
-    String(data.regNum || '').trim(), String(data.address || '').trim(), String(data.subdist || '').trim(),
-    String(data.dist || '').trim(), String(data.phone || '').trim(), String(data.size || '').trim(),
-    data.tMale || '', data.tFemale || '', data.tTotal || '', data.sMale || '', data.sFemale || '',
-    data.sTotal || '', data.lat || '', data.lng || ''
-  ]];
+    id, status, data.mosque, name, data.head, data.eduSec, data.eduRel, data.foundedDate, data.regNum,
+    data.address, data.subdist, data.dist, data.phone, data.size
+  ].map(cellText_).concat(counts)];
   sheet.getRange(row, 1, 1, values[0].length).setValues(values);
   return {success: true, message: 'เพิ่มข้อมูลศูนย์ตาดีกาเรียบร้อยแล้ว', row: row, id: id};
 }
@@ -157,7 +156,7 @@ function addTadika(payload) {
 // --- สถิติระบบนิเทศออนไลน์ (นับเฉพาะตาดีกาที่ได้รับการนิเทศ จาก ADDR_TADEKA + DATA_TADEKA) ---
 function getStats() {
   const ss = SpreadsheetApp.openById(SHEET_ID);
-  let totalTadika = 0, totalEval = 0, totalUsers = 0, sumPct = 0;
+  let totalTadika = 0, totalEval = 0, totalUsers = 0, sumPct = 0, sumPctN = 0;
   let registered = 0, unregistered = 0;
   let tMale = 0, tFemale = 0, tTotal = 0, sMale = 0, sFemale = 0, sTotal = 0;
   const levelCounts = { 'ดีมาก': 0, 'ดี': 0, 'พอใช้': 0, 'ต้องปรับปรุง': 0, 'ไม่ระบุ': 0 };
@@ -185,7 +184,7 @@ function getStats() {
         let lvl = String(r[ciLvl] || '').trim();
         if(!lvl || !(lvl in levelCounts)) lvl = 'ไม่ระบุ';
         levelCounts[lvl]++;
-        if(!isNaN(pct)) sumPct += pct;
+        if(!isNaN(pct) && pct > 0) { sumPct += pct; sumPctN++; } // ร้อยละว่างหรือ 0 = ยังไม่ได้ให้คะแนน (เกณฑ์เดียวกับปอเนาะ)
         latest.push({ name: String(r[ciName] || ''), timestamp: formatDate(r[ciTs]), pct: isNaN(pct) ? 0 : pct, level: lvl });
       });
     }
@@ -256,7 +255,7 @@ function getStats() {
       students: { male: sMale, female: sFemale, total: sTotal },
       totalEval: totalEval,
       totalUsers: totalUsers,
-      avgPct: totalEval ? Math.round(sumPct / totalEval) : 0,
+      avgPct: sumPctN ? Math.round(sumPct / sumPctN) : 0,
       levelCounts: levelCounts,
       latest: latest.slice(0, 10),
       tkTotal: tkTotal,
@@ -373,11 +372,12 @@ function ensureLogFileSheet() {
 }
 
 function backupEvaluationRow(sheet, type, row, action, actor) {
-  const oldValues = sheet.getRange(row, 1, 1, DATA_HEADERS.length).getValues()[0];
+  const isRegister = sheet.getName() === getAddrSheet(type);
+  const oldValues = sheet.getRange(row, 1, 1, Math.max(sheet.getLastColumn(), DATA_HEADERS.length)).getValues()[0];
   const logSheet = ensureLogFileSheet();
   logSheet.appendRow([
     new Date(), action, sheet.getName(), type, row,
-    String(oldValues[1] || ''), String(oldValues[2] || ''), String(actor || ''), JSON.stringify(oldValues)
+    String(oldValues[isRegister ? 0 : 1] || ''), String(oldValues[isRegister ? (type === TYPE_PONDOK ? 1 : 3) : 2] || ''), String(actor || ''), JSON.stringify(oldValues)
   ]);
 }
 
@@ -390,7 +390,7 @@ function formatDate(d) {
 }
 
 // --- ดึงประวัติการนิเทศของศูนย์ที่เลือก (ค้นหาจากทั้ง 2 ชีต DATA) ---
-function getEvaluations(tadikaId) {
+function getEvaluations(tadikaId, user) {
   const ss = SpreadsheetApp.openById(SHEET_ID);
   tadikaId = String(tadikaId).trim();
   const list = [];
@@ -421,6 +421,7 @@ function getEvaluations(tadikaId) {
           level: rows[i][10],
           details: details,
           supervisor: rows[i][12],
+          canEdit: canEditRecord_(user, rows[i][12], details),
           lastEdit: formatDate(rows[i][14]),
           lastEditor: rows[i][13]
         });
@@ -432,20 +433,15 @@ function getEvaluations(tadikaId) {
 }
 
 // --- ลบประวัติการนิเทศเฉพาะรายการของศูนย์ที่เลือก ---
-function deleteEvaluation(payload) {
-  const session = getReportSession(payload);
-  if (!session) return {success: false, message: 'หมดเวลาเข้าสู่ระบบ กรุณาเข้าสู่ระบบใหม่'};
-  const centerId = String(payload.centerId || '').trim();
+function deleteEvaluation(payload, user) {
   const type = String(payload.type || '').trim();
-  const row = Number(payload.row);
-  if (!centerId || ![TYPE_TADEKA, TYPE_PONDOK].includes(type) || !Number.isInteger(row) || row < 2) {
-    return {success: false, message: 'ข้อมูลรายการที่ต้องการลบไม่ถูกต้อง'};
-  }
+  if (![TYPE_TADEKA, TYPE_PONDOK].includes(type)) return {success: false, message: 'ข้อมูลรายการที่ต้องการลบไม่ถูกต้อง'};
   const sheet = SpreadsheetApp.openById(SHEET_ID).getSheetByName(getDataSheet(type));
-  if (!sheet || row > sheet.getLastRow()) return {success: false, message: 'ไม่พบรายการที่ต้องการลบ'};
-  const savedId = String(sheet.getRange(row, 2).getValue() || '').trim();
-  if (savedId !== centerId) return {success: false, message: 'ไม่อนุญาตให้ลบข้อมูลของศูนย์อื่น'};
-  backupEvaluationRow(sheet, type, row, 'ลบก่อนดำเนินการ', session.username || 'ผู้ใช้งาน');
+  const row = findRecordRow_(sheet, payload.centerId, payload.row, payload.timestamp);
+  if (!row) return RECORD_GONE;
+  const old = sheet.getRange(row, 1, 1, DATA_HEADERS.length).getValues()[0];
+  if (!canEditRecord_(user, old[12], parseDetails_(old[11]))) return NOT_OWNER;
+  backupEvaluationRow(sheet, type, row, 'ลบก่อนดำเนินการ', user.username);
   sheet.deleteRow(row);
   return {success: true, message: 'ลบประวัติการนิเทศเรียบร้อยแล้ว'};
 }
@@ -474,6 +470,7 @@ function getReportEvaluations(filters) {
       if (String(r[1] || '').trim() !== centerId) return;
       let details = {};
       try { details = JSON.parse(r[11] || '{}') || {}; } catch (e) { details = {}; }
+      delete details._meta; // ไม่ส่งข้อมูลบัญชีผู้บันทึกเข้ารายงาน/AI
       list.push({ row: i + 2, type: cfg.type, timestamp: formatDate(r[0]), id: centerId,
         name: String(r[2] || ''), formType: String(r[3] || ''), score1: r[4], score2: r[5],
         score3: r[6], score4: r[7], totalScore: r[8], pct: r[9], level: String(r[10] || ''),
@@ -517,52 +514,35 @@ function authorizeExternalRequest() {
   return 'อนุมัติสิทธิ์การเชื่อมต่อภายนอกแล้ว (HTTP ' + response.getResponseCode() + ')';
 }
 
-// --- บันทึก/แก้ไขผลนิเทศ + อัปเดตข้อมูลศูนย์ (เลือกชีตตามประเภทตาดีกา/ปอเนาะ) ---
+// --- บันทึก/แก้ไขผลนิเทศ + อัปเดตทะเบียนเฉพาะช่องที่แก้ (เลือกชีตตามประเภทตาดีกา/ปอเนาะ) ---
+const REGISTER_COLUMNS = {
+  [TYPE_TADEKA]: { status: 2, mosque: 3, name: 4, head: 5, eduSec: 6, eduRel: 7, foundedDate: 8, regNum: 9, address: 10, subdist: 11, dist: 12,
+    phone: 13, size: 14, tMale: 15, tFemale: 16, tTotal: 17, sMale: 18, sFemale: 19, sTotal: 20, lat: 21, lng: 22, rooms: 23 },
+  // บันทึกปอเนาะทำในระบบปอเนาะ ที่นี่จึงแก้ทะเบียนปอเนาะไม่ได้
+  [TYPE_PONDOK]: null
+};
+const REGISTER_NUMBERS = ['tMale', 'tFemale', 'tTotal', 'sMale', 'sFemale', 'sTotal', 'lat', 'lng'];
 function saveEvaluation(payload, user) {
   const ss = SpreadsheetApp.openById(SHEET_ID);
   const t = payload.tadikaData || {};
   const e = payload.evalData || {};
-  // ประเภทศูนย์: มาจากข้อมูลศูนย์ (เพิ่ม), หรือจากประวัติที่กำลังแก้ไข (แก้ไข)
-  const type = (t && t.type) || (payload.editType && payload.editType.trim()) || TYPE_TADEKA;
-  const dataType = (payload.editRow && !isNaN(payload.editRow) && payload.editType && payload.editType.trim())
-    ? payload.editType.trim() : type;
+  const id = String(t.id || '').trim();
+  const isEdit = !!payload.editRow;
+  const requestId = requestIdOf_(payload);
+  // ประเภทศูนย์: มาจากประวัติที่กำลังแก้ไข หรือจากข้อมูลศูนย์
+  const type = String((isEdit && payload.editType) || t.type || TYPE_TADEKA).trim();
+  if (![TYPE_TADEKA, TYPE_PONDOK].includes(type)) return {success: false, message: 'ประเภทศูนย์ไม่ถูกต้อง'};
+  const checked = checkScores_(e, ['score1', 'score2', 'score3', 'score4']);
+  if (checked.error) return {success: false, message: checked.error};
 
-  if (![TYPE_TADEKA, TYPE_PONDOK].includes(type) || ![TYPE_TADEKA, TYPE_PONDOK].includes(dataType)) {
-    return {success: false, message: 'ประเภทศูนย์ไม่ถูกต้อง'};
-  }
-
-  // ตรวจทุกแถวที่จะเขียนก่อนเริ่มเขียน กันเขียนทับข้อมูลของศูนย์อื่น
   const addressSheet = ss.getSheetByName(getAddrSheet(type));
-  const isEdit = !!payload.editRow && !isNaN(payload.editRow);
-  if ((t.row && !rowMatchesId_(addressSheet, t.row, 1, t.id, type === TYPE_PONDOK ? 3 : 6)) ||
-      (isEdit && !rowMatchesId_(ss.getSheetByName(getDataSheet(dataType)), payload.editRow, 2, t.id, 2))) {
-    return {success: false, message: 'รายการนี้ไม่ตรงกับศูนย์ที่เลือก กรุณาโหลดข้อมูลใหม่'};
-  }
+  const addressRow = findIdRow_(addressSheet, 1, type === TYPE_PONDOK ? 3 : 6, id, t.row);
+  if (!isEdit && !addressRow) return {success: false, message: 'ไม่พบรหัสศูนย์ในทะเบียน กรุณาเลือกศูนย์ใหม่'};
 
-  // อัปเดตข้อมูลศูนย์ลงชีต ADDR ที่ตรงตามประเภท
-  if(addressSheet && t.row) {
-    if (type === TYPE_PONDOK) {
-      // ADDR_PONDOK: A รหัส, B ชื่อ, C ที่อยู่, D อำเภอ, E ตำบล, F โทร,
-      // G บุคลากร, H ผู้เรียน, I ผู้เรียนต่างชาติ, J พิกัด x, K พิกัด y
-      addressSheet.getRange(t.row, 2, 1, 10).setValues([[
-        t.name, t.address, t.dist, t.subdist, t.phone, t.tTotal, t.sTotal,
-        t.foreignStudents || '', t.lat, t.lng
-      ]]);
-    } else {
-      const updateValues = [[
-        t.status, t.mosque, t.name, t.head, t.eduSec, t.eduRel, t.foundedDate, t.regNum,
-        t.address, t.subdist, t.dist, t.phone, t.size, t.tMale, t.tFemale, t.tTotal,
-        t.sMale, t.sFemale, t.sTotal, t.lat, t.lng, t.rooms
-      ]];
-      addressSheet.getRange(t.row, 2, 1, 22).setValues(updateValues);
-    }
-  }
-
-  // บันทึก/แก้ไขผลนิเทศลงชีต DATA ที่ตรงตามประเภท
-  const dataSheet = ensureDataSheet(dataType);
+  const dataSheet = ensureDataSheet(type);
   const supervisor = user.fname || user.username; // จาก session ไม่ใช้ชื่อที่หน้าเว็บส่งมา
   const now = new Date();
-  const detailsJSON = JSON.stringify({
+  const details = {
     answers: e.answers || {},
     notes: e.notes || {},
     generalRecord: e.generalRecord || {},
@@ -575,33 +555,51 @@ function saveEvaluation(payload, user) {
     comment: e.comment || '',
     strengths: e.strengths || '',
     improve: e.improve || ''
-  });
+  };
 
-  if(payload.editRow && !isNaN(payload.editRow)) {
-    const row = Number(payload.editRow);
-    backupEvaluationRow(dataSheet, dataType, row, 'แก้ไขก่อนบันทึก', supervisor);
-    dataSheet.getRange(row, 4).setValue(e.formType);
-    dataSheet.getRange(row, 5).setValue(e.score1);
-    dataSheet.getRange(row, 6).setValue(e.score2);
-    dataSheet.getRange(row, 7).setValue(e.score3);
-    dataSheet.getRange(row, 8).setValue(e.score4);
-    dataSheet.getRange(row, 9).setValue(e.totalScore);
-    dataSheet.getRange(row, 10).setValue(e.pct);
-    dataSheet.getRange(row, 11).setValue(e.level);
-    dataSheet.getRange(row, 12).setValue(detailsJSON);
-    // คงผู้นิเทศเดิมไว้ที่ M และบันทึกผู้แก้ไข/เวลาไว้ที่ N:O
-    const originalSupervisor = dataSheet.getRange(row, 13).getValue() || supervisor;
-    dataSheet.getRange(row, 13, 1, 3).setValues([[originalSupervisor, supervisor, now]]);
+  let row = 0;
+  if (isEdit) {
+    row = findRecordRow_(dataSheet, id, payload.editRow, payload.editTimestamp);
+    if (!row) return RECORD_GONE;
+  } else {
+    const saved = findSavedRow_(dataSheet, id, user, requestId, details, 12, e.formType);
+    if (saved && saved.same) return {success: true, duplicate: true, message: 'รายการนี้บันทึกไว้แล้ว ระบบไม่ได้บันทึกซ้ำ'};
+    if (saved) row = saved.row;
+  }
+  const old = row ? dataSheet.getRange(row, 1, 1, DATA_HEADERS.length).getValues()[0] : null;
+  const oldDetails = old ? parseDetails_(old[11]) : {};
+  if (old && !canEditRecord_(user, old[12], oldDetails)) return NOT_OWNER;
+  details._meta = Object.assign({}, old ? oldDetails._meta : { owner: user.username, requestId: requestId });
+  if (old) { details._meta.editedBy = user.username; details._meta.editedAt = formatDate(now); }
+  const detailsJSON = JSON.stringify(details);
+  const tooLong = detailsTooLong_(detailsJSON);
+  if (tooLong) return {success: false, message: tooLong};
+
+  const columns = REGISTER_COLUMNS[type];
+  const register = addressRow && columns
+    ? registerChanges_(addressSheet, addressRow, columns, REGISTER_NUMBERS, t, payload.tadikaBase) : { cells: [] };
+  if (register.error) return {success: false, message: register.error};
+  if (old) backupEvaluationRow(dataSheet, type, row, 'แก้ไขก่อนบันทึก', supervisor);
+  if (register.cells.length) {
+    backupEvaluationRow(addressSheet, type, addressRow, 'แก้ไขทะเบียนก่อนบันทึก', supervisor);
+    writeCells_(addressSheet, addressRow, register.cells);
+  }
+
+  const result = [cellText_(e.formType)].concat(checked.scores, checked.total, checked.pct, checked.level, detailsJSON);
+  const registerNote = register.cells.length ? ' และปรับปรุงทะเบียนศูนย์แล้ว' : '';
+  if (old) {
+    dataSheet.getRange(row, 4, 1, 9).setValues([result]);
+    // คงผู้นิเทศเดิม (M) ไว้ บันทึกเฉพาะผู้แก้ไขและเวลา (N:O)
+    dataSheet.getRange(row, 14, 1, 2).setValues([[cellText_(supervisor), now]]);
     return {
       success: true,
-      message: 'แก้ไขผลการนิเทศเรียบร้อยแล้ว!<br>แก้ไขครั้งล่าสุด: ' + formatDate(now) + ' โดย ' + supervisor,
+      message: 'แก้ไขผลการนิเทศเรียบร้อยแล้ว' + registerNote + '<br>แก้ไขครั้งล่าสุด: ' + formatDate(now) + ' โดย ' + supervisor,
       lastEdit: formatDate(now),
       lastEditor: supervisor
     };
   }
-
-  dataSheet.appendRow([now, t.id, t.name, e.formType, e.score1, e.score2, e.score3, e.score4, e.totalScore, e.pct, e.level, detailsJSON, supervisor, supervisor, now]);
-  return {success: true, message: 'อัปเดตข้อมูลศูนย์ และบันทึกผลการนิเทศเรียบร้อยแล้ว!', lastEdit: formatDate(now), lastEditor: supervisor};
+  dataSheet.appendRow([now, registerId_(addressSheet, addressRow, 1), cellText_(t.name)].concat(result, cellText_(supervisor), cellText_(supervisor), now));
+  return {success: true, message: 'บันทึกผลการนิเทศเรียบร้อยแล้ว' + registerNote, lastEdit: formatDate(now), lastEditor: supervisor};
 }
 
 // ============================================================
